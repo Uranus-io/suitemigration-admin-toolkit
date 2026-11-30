@@ -55,15 +55,20 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 	// two together. See docs/RELEASE_PROCESS.md.
 	var SCRIPT_VERSION = "1.0.0";
 
-	// Journal entries linked to each other (for example by a $0 payment that
-	// NetSuite saved only as a link) can't be deleted while the other one still
-	// exists. Reduce deletes in parallel, so one of a linked pair can fail only
-	// because its partner hadn't been deleted yet. Reduce reports each JE that
-	// fails, and summarize retries them once the rest of the run is done. Only
-	// JEs this run selected are retried, and nothing is edited.
+	// Two journal entries can be linked (for example by a $0 payment that
+	// NetSuite saved only as a link). The link blocks one direction: the entry
+	// that is linked to can't be deleted until the one linking to it is gone, and
+	// that one deletes normally. Reduce deletes in parallel, so the blocked entry
+	// can fail only because its partner hadn't been deleted yet. Reduce reports
+	// each JE that fails with this link error, and summarize retries them once
+	// the rest of the run is done. Only JEs this run selected are retried,
+	// nothing is edited, and other failures (closed period, permissions) aren't
+	// retried, so they can't use up the retry's governance.
 	var JE_FAILED_KEY = "jeFailed";
 	// Governance units one retried journal entry delete needs.
 	var JE_RETRY_UNITS = 30;
+	// NetSuite's message when a transaction is blocked by a link to it.
+	var JE_LINK_ERROR_PATTERN = /linked to by one or more transactions/i;
 
 	/**
 	 * Transaction record types — these support "trandate" filtering.
@@ -402,7 +407,7 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 		} catch (error) {
 			log.error(
 				"Delete Failed",
-				"ID: " + recordId + ", Error: " + error.message,
+				"ID: " + recordId + ", Error: " + error.name + ": " + error.message,
 			);
 			failedCount++;
 			context.write({
@@ -412,8 +417,11 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 					failed: failedCount,
 				}),
 			});
-			// Summarize retries failed JEs once the rest of the run is done.
-			if (recordType === "journalentry") {
+			// Summarize retries JEs blocked by a link once the rest of the run is done.
+			if (
+				recordType === "journalentry" &&
+				JE_LINK_ERROR_PATTERN.test(String(error.message))
+			) {
 				context.write({ key: JE_FAILED_KEY, value: String(recordId) });
 			}
 		}
@@ -565,7 +573,14 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 					deleted++;
 					log.audit("JE Retry Deleted", "ID: " + remaining[i]);
 				} catch (e) {
-					stillFailing.push(remaining[i]);
+					if (e.name === "RCRD_DSNT_EXIST") {
+						// Already gone, e.g. deleted by an earlier attempt of a
+						// restarted summarize. Count it so the totals stay right.
+						deleted++;
+						log.audit("JE Retry Already Deleted", "ID: " + remaining[i]);
+					} else {
+						stillFailing.push(remaining[i]);
+					}
 				}
 			}
 			progress = stillFailing.length < remaining.length;
@@ -586,6 +601,13 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 		var totalDeleted = 0;
 		var totalFailed = 0;
 		var failedJournalIds = [];
+
+		if (summary.isRestarted) {
+			log.audit(
+				"Summarize Restarted",
+				"JEs the earlier attempt already retried and deleted are counted as deleted.",
+			);
+		}
 
 		summary.output.iterator().each(function (key, value) {
 			if (key === "result") {
