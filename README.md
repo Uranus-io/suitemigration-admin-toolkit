@@ -12,6 +12,7 @@ Built and published by [SuiteMigration](https://suitemigration.com).
 
 - Delete by **subsidiary**, **record type** and **date range**
 - Target records by **External ID**: all, populated, blank, or matching the SuiteMigration format
+- Limit a deletion to **one source** when several SuiteMigration sources share a subsidiary
 - Pick a single record type, or a group (**All Records**, **All Entities**, **All Transactions**) covering the 22 types the toolkit supports
 - **Review before deleting.** A confirmation modal restates the criteria the job will run with
 - **Live progress**, with counts as the job works through the records and per-type deleted and failed totals
@@ -77,7 +78,8 @@ Records have to come out in the right sequence, so a group run works through the
 Deleting a customer reaches past the records your criteria matched. It also
 processes that customer's sub-customers and their contacts, deepest level first,
 so the number of records touched can exceed the count you started from. Read the
-deployment guide before you confirm one.
+deployment guide before you confirm one. If you limit the deletion to one
+source, a customer with a sub-customer or contact from anywhere else is skipped.
 
 Two journal entries can be linked, for example by a $0 customer payment that
 NetSuite saved only as a link. One of them then can't be deleted until the other
@@ -110,7 +112,7 @@ is why every run reports failed totals next to the deleted ones.
 
 Upload both files from `scripts/` into the same File Cabinet folder
 (`Documents > Files > SuiteScripts`), then create the script records. That means
-two script records, one of which needs seven parameters with IDs that have to
+two script records, one of which needs eight parameters with IDs that have to
 match exactly.
 
 Full instructions, including those IDs:

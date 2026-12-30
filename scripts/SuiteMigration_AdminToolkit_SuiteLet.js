@@ -22,7 +22,8 @@
  * - Deployment ID: customdeploy_sm_toolkit_delete_mr
  * - Parameters: custscript_sm_recordtype, custscript_sm_subsidiary,
  *   custscript_sm_externalid, custscript_sm_trandate_from, custscript_sm_trandate_to,
- *   custscript_sm_createddate_from, custscript_sm_createddate_to
+ *   custscript_sm_createddate_from, custscript_sm_createddate_to,
+ *   custscript_sm_source
  *
  * See DEPLOYMENT_GUIDE.md for full setup instructions.
  */
@@ -71,7 +72,20 @@ define([
 		{ id: "custscript_sm_trandate_to", label: "Transaction Date To" },
 		{ id: "custscript_sm_createddate_from", label: "Created Date From" },
 		{ id: "custscript_sm_createddate_to", label: "Created Date To" },
+		{ id: "custscript_sm_source", label: "Source" },
 	];
+
+	// Sent as the source when none was entered, so an empty value always means
+	// something was lost on the way, never "every source". Keep in step with the
+	// Map/Reduce.
+	var ALL_SOURCES = "*";
+	// A source ID is the connection ID that starts each SuiteMigration External
+	// ID, up to the first "__". Keep in step with the Map/Reduce.
+	var SOURCE_ID_PATTERN = /^[A-Za-z0-9-]+(_[A-Za-z0-9-]+)*$/;
+	var SOURCE_ID_ERROR =
+		"The Source ID is not valid. Enter only the part of the External ID before the first double underscore (__).";
+	var SOURCE_BLANK_ERROR =
+		"A Source ID can't be combined with the Blank External ID option, because records with no External ID don't belong to a source.";
 
 	// About tab content (styles + markup). Kept inline so the toolkit stays a
 	// single Suitelet file — fewer files to upload and upgrade in NetSuite.
@@ -1018,6 +1032,23 @@ define([
 			"  var SM_PARAMS_MISSING = " +
 			(paramsMissing ? "true" : "false") +
 			";" +
+			"  var SM_SOURCE_RE = new RegExp(" +
+			JSON.stringify(SOURCE_ID_PATTERN.source) +
+			");" +
+			"  function smSource() {" +
+			"    try { return (nlapiGetFieldValue('custpage_source') || '').trim(); } catch(e) { return ''; }" +
+			"  }" +
+			"  function smSourceError() {" +
+			"    var src = smSource(); var ext = '';" +
+			"    if (!src) return '';" +
+			"    if (!SM_SOURCE_RE.test(src)) return " +
+			JSON.stringify(SOURCE_ID_ERROR) +
+			";" +
+			"    try { ext = nlapiGetFieldValue('custpage_externalid') || ''; } catch(e) {}" +
+			"    return ext === 'blank' ? " +
+			JSON.stringify(SOURCE_BLANK_ERROR) +
+			" : '';" +
+			"  }" +
 			"  function updateConfirmation() {" +
 			"    var div = document.getElementById('custpage_confirmation_text');" +
 			"    if (!div) return;" +
@@ -1069,6 +1100,14 @@ define([
 			"        msg = 'This will delete <span class=\"custpage-confirm-value\">' + label + '</span>' + inSub + ' with creation dates before and including <span class=\"custpage-confirm-value\">' + t + '</span>. All records with creation dates after <span class=\"custpage-confirm-value\">' + t + '</span> will not be deleted.';" +
 			"      }" +
 			"    }" +
+			// The source is only put in the page once it matches the pattern, which
+			// allows no HTML characters.
+			"    var src = smSource();" +
+			"    if (msg && src && !smSourceError()) {" +
+			"      msg += '<br><br>Only records from source <span class=\"custpage-confirm-value\">' + src + '</span> will be deleted.';" +
+			"    } else if (msg && !src && pmVal !== 'blank') {" +
+			"      msg += '<br><br>No Source ID was entered, so matching records from <span class=\"custpage-confirm-value\">every source</span> will be deleted.';" +
+			"    }" +
 			"    window.__smMsg = msg;" +
 			"    div.innerHTML = msg ? '<div style=\"padding:10px;background:#fff3e0;border:1px solid #ff9800;border-radius:4px;margin-top:10px;color:#e65100;font-weight:bold;width:580px;\">' + msg + '</div>' : '';" +
 			"  }" +
@@ -1083,7 +1122,7 @@ define([
 			"    try { tt = nlapiGetFieldValue('custpage_trandateto') || ''; } catch(e) {}" +
 			"    try { cf = nlapiGetFieldValue('custpage_createddatefrom') || ''; } catch(e) {}" +
 			"    try { ct = nlapiGetFieldValue('custpage_createddateto') || ''; } catch(e) {}" +
-			"    var state = mode + '|' + recType + '|' + sub + '|' + pmv + '|' + tf + '|' + tt + '|' + cf + '|' + ct;" +
+			"    var state = mode + '|' + recType + '|' + sub + '|' + pmv + '|' + tf + '|' + tt + '|' + cf + '|' + ct + '|' + smSource();" +
 			"    if (state === lastState) return;" +
 			"    lastState = state;" +
 			"    var isEntity = (recType === 'customer' || recType === 'vendor' || recType === 'employee' || recType === 'item' || recType === 'job' || recType === 'all_records' || recType === 'all_entities');" +
@@ -1242,7 +1281,12 @@ define([
 			"      if (!isDel) return;" +
 			"      if (window.__smConfirmed) return;" +
 			"      e.preventDefault(); e.stopImmediatePropagation();" +
+			"      var srcErr = smSourceError();" +
+			"      if (srcErr) { alert(srcErr); return; }" +
 			"      window.__smPendingBtn = btn;" +
+			// Refresh now: a source typed just before the click may not have been
+			// picked up by the timer yet.
+			"      toggleDateFields();" +
 			"      smShowModal();" +
 			"    }, true);" +
 			"    var attempts = 0;" +
@@ -1314,6 +1358,10 @@ define([
 			"<li>Blank &mdash; records with no External ID.</li>" +
 			"<li>All populated values that match SuiteMigration &mdash; records whose External ID matches the SuiteMigration format.</li>" +
 			"</ul></li>" +
+			"<li><b>Source ID</b> &mdash; optional. Deletes only the records that came from one SuiteMigration source, for when several sources share " +
+			(isOneWorld ? "a subsidiary" : "this account") +
+			". Enter the part of the External ID before the first double underscore: for <code>1111__55__txn_901</code>, enter <code>1111</code>. " +
+			"Leave it blank to include every source. Trial Balance push journal entries are not deleted when a Source ID is entered.</li>" +
 			"<li><b>Record Type</b> &mdash; a single record type, or a group option: All Records, All Entities (Customers, Vendors, Employees, Items, Projects), or All Transactions.</li>" +
 			"<li><b>Date Filter</b> &mdash; how records are matched by date:" +
 			"<ul style='margin:4px 0;'>" +
@@ -1385,6 +1433,19 @@ define([
 		externalIdField.addSelectOption({
 			value: "sm_match",
 			text: "All populated values that match SuiteMigration",
+		});
+
+		// --- Source ID (below External ID, optional) ---
+		form.addFieldGroup({
+			id: "custpage_grp_source",
+			label: " ",
+			tab: "custpage_tab_delete",
+		});
+		form.addField({
+			id: "custpage_source",
+			type: serverWidget.FieldType.TEXT,
+			label: "Source ID (optional)",
+			container: "custpage_grp_source",
 		});
 
 		// --- Row 2: Record Type ---
@@ -1669,6 +1730,9 @@ define([
 		var recordType = context.request.parameters.custpage_recordtype;
 		var subsidiaryId = context.request.parameters.custpage_subsidiary;
 		var externalIdMode = context.request.parameters.custpage_externalid;
+		var sourceParam = (
+			context.request.parameters.custpage_source || ""
+		).trim();
 		var dateFilter = context.request.parameters.custpage_datefilter;
 		var tranDateFrom = context.request.parameters.custpage_trandatefrom;
 		var tranDateTo = context.request.parameters.custpage_trandateto;
@@ -1700,6 +1764,10 @@ define([
 			context.request.parameters.custpage_acc_failed || "0",
 			10,
 		);
+		var accSkipped = parseInt(
+			context.request.parameters.custpage_acc_skipped || "0",
+			10,
+		);
 		var accResults = context.request.parameters.custpage_acc_results || "";
 
 		// Subsidiary is only required — and only present — on OneWorld accounts.
@@ -1717,6 +1785,29 @@ define([
 				'<h3 style="color: red;">Please select ' +
 					(isOneWorld ? "a subsidiary, an" : "an") +
 					" External ID option, record type, and date filter option.</h3>" +
+					'<p><a href="javascript:history.back()">Go Back</a></p>',
+			);
+			return;
+		}
+
+		// Validate the source. Chain steps always carry one (a source ID or
+		// ALL_SOURCES), so a step that lost it stops here rather than deleting
+		// every source's records.
+		var sourceId = sourceParam === ALL_SOURCES ? "" : sourceParam;
+		var sourceError = "";
+		if (isChainRequest && !sourceParam) {
+			sourceError =
+				"Deletion stopped: the source was lost between record types. Start the deletion again.";
+		} else if (sourceId && !SOURCE_ID_PATTERN.test(sourceId)) {
+			sourceError = SOURCE_ID_ERROR;
+		} else if (sourceId && externalIdMode === "blank") {
+			sourceError = SOURCE_BLANK_ERROR;
+		}
+		if (sourceError) {
+			context.response.write(
+				'<h3 style="color: red;">' +
+					sourceError +
+					"</h3>" +
 					'<p><a href="javascript:history.back()">Go Back</a></p>',
 			);
 			return;
@@ -1832,6 +1923,7 @@ define([
 				custscript_sm_recordtype: currentType,
 				custscript_sm_subsidiary: subsidiaryId || "",
 				custscript_sm_externalid: externalIdMode,
+				custscript_sm_source: sourceId || ALL_SOURCES,
 			};
 
 			// Pass date params based on effective mode
@@ -1856,6 +1948,8 @@ define([
 					taskId +
 					", Mode: " +
 					dateFilter +
+					", Source: " +
+					(sourceId || "All") +
 					", Record Type: " +
 					currentType +
 					(chainTotal
@@ -1873,6 +1967,7 @@ define([
 					completed: chainCompleted,
 					dateFilter: dateFilter,
 					externalIdMode: externalIdMode,
+					source: sourceId || ALL_SOURCES,
 					subsidiaryId: subsidiaryId,
 					tranDateFrom: tranDateFrom || "",
 					tranDateTo: tranDateTo || "",
@@ -1889,6 +1984,8 @@ define([
 				accDeleted,
 				accFailed,
 				accResults,
+				accSkipped,
+				sourceId,
 			);
 		} catch (error) {
 			log.error("Error Submitting Task", error);
@@ -1945,6 +2042,7 @@ define([
 			// wrote to the shared cache. Best-effort — null if unavailable.
 			var deleted = null;
 			var failed = null;
+			var skipped = null;
 			if (taskStatus.status === "COMPLETE") {
 				try {
 					var resultCache = cache.getCache({
@@ -1958,6 +2056,7 @@ define([
 						var parsed = JSON.parse(cachedResult);
 						deleted = parsed.deleted;
 						failed = parsed.failed;
+						skipped = parsed.skipped;
 					}
 				} catch (e) {}
 			}
@@ -1971,6 +2070,7 @@ define([
 					pendingReduce: pendingReduce,
 					deleted: deleted,
 					failed: failed,
+					skipped: skipped,
 				}),
 			);
 		} catch (e) {
@@ -1988,20 +2088,23 @@ define([
 		accDeleted,
 		accFailed,
 		accResults,
+		accSkipped,
+		sourceId,
 	) {
+		accSkipped = accSkipped || 0;
 		accDeleted = accDeleted || 0;
 		accFailed = accFailed || 0;
 		accResults = accResults || "";
 
 		// Parse per-type results carried across chain steps.
-		// Format: "type:deleted:failed|type:deleted:failed"
+		// Format: "type:deleted:failed:skipped|type:deleted:failed:skipped"
 		var resultsMap = {};
 		if (accResults) {
 			var resultEntries = accResults.split("|");
 			for (var ri = 0; ri < resultEntries.length; ri++) {
 				var rp = resultEntries[ri].split(":");
-				if (rp.length === 3) {
-					resultsMap[rp[0]] = { d: rp[1], f: rp[2] };
+				if (rp.length === 4) {
+					resultsMap[rp[0]] = { d: rp[1], f: rp[2], s: rp[3] };
 				}
 			}
 		}
@@ -2046,7 +2149,11 @@ define([
 						? "Deleted: " + resultsMap[ctype].d
 						: "";
 					var cFail = resultsMap[ctype]
-						? "Failed: " + resultsMap[ctype].f
+						? "Failed: " +
+							resultsMap[ctype].f +
+							(Number(resultsMap[ctype].s) > 0
+								? "<br>Skipped: " + resultsMap[ctype].s
+								: "")
 						: "";
 					var cHasFail =
 						resultsMap[ctype] && Number(resultsMap[ctype].f) > 0;
@@ -2110,6 +2217,10 @@ define([
 				chainInfo.externalIdMode +
 				'">';
 			chainFormHtml +=
+				'<input type="hidden" name="custpage_source" value="' +
+				escapeHtml(chainInfo.source) +
+				'">';
+			chainFormHtml +=
 				'<input type="hidden" name="custpage_datefilter" value="' +
 				chainInfo.dateFilter +
 				'">';
@@ -2149,6 +2260,8 @@ define([
 				'<input type="hidden" name="custpage_acc_deleted" id="accDeletedField" value="">';
 			chainFormHtml +=
 				'<input type="hidden" name="custpage_acc_failed" id="accFailedField" value="">';
+			chainFormHtml +=
+				'<input type="hidden" name="custpage_acc_skipped" id="accSkippedField" value="">';
 			chainFormHtml +=
 				'<input type="hidden" name="custpage_acc_results" id="accResultsField" value="">';
 			chainFormHtml += "</form>";
@@ -2214,6 +2327,11 @@ define([
 			'<div class="record-type" id="subtitleText">' +
 			subtitleText +
 			"</div>" +
+			(sourceId
+				? '<div class="record-type">Source ID: ' +
+					escapeHtml(sourceId) +
+					"</div>"
+				: "") +
 			'<div class="progress-container">' +
 			'<div class="progress-bar"><div class="progress-fill" id="progressFill" style="width: 0%"></div></div>' +
 			'<div class="progress-text" id="progressText">0%</div>' +
@@ -2248,6 +2366,9 @@ define([
 			";" +
 			"var accFailed = " +
 			accFailed +
+			";" +
+			"var accSkipped = " +
+			accSkipped +
 			";" +
 			"var accResults = " +
 			JSON.stringify(accResults) +
@@ -2298,6 +2419,8 @@ define([
 			"        clearInterval(refreshInterval);" +
 			"        var runDeleted = (typeof data.deleted === 'number') ? data.deleted : null;" +
 			"        var runFailed = (typeof data.failed === 'number') ? data.failed : 0;" +
+			"        var runSkipped = (typeof data.skipped === 'number') ? data.skipped : 0;" +
+			"        var totSkipped = accSkipped + runSkipped;" +
 			"        var totDeleted = accDeleted + (runDeleted || 0);" +
 			"        var totFailed = accFailed + (runFailed || 0);" +
 			"        var haveCounts = (runDeleted !== null);" +
@@ -2307,15 +2430,18 @@ define([
 			"          var failClass = totFailed > 0 ? 's-failed-has' : 's-failed-none';" +
 			"          sb.style.display = 'block';" +
 			"          sb.innerHTML = (label ? '<b>' + label + '</b> &mdash; ' : '') + '<span class=\"s-deleted\">Deleted: ' + totDeleted.toLocaleString() + '</span> &nbsp;&middot;&nbsp; <span class=\"' + failClass + '\">Failed: ' + totFailed.toLocaleString() + '</span>';" +
+			"          if (totSkipped > 0) {" +
+			"            sb.innerHTML += ' &nbsp;&middot;&nbsp; <b>Skipped: ' + totSkipped.toLocaleString() + '</b><div class=\"note\">Skipped customers have a sub-customer or contact that is not from this source. See Customer Skipped in the script log.</div>';" +
+			"          }" +
 			"        };" +
-			"        var runEntry = currentRecordType + ':' + (runDeleted || 0) + ':' + (runFailed || 0);" +
+			"        var runEntry = currentRecordType + ':' + (runDeleted || 0) + ':' + (runFailed || 0) + ':' + runSkipped;" +
 			"        var newResults = accResults ? (accResults + '|' + runEntry) : runEntry;" +
 			"        var curHasFail = (runFailed || 0) > 0;" +
 			"        var cd = document.getElementById('curDel');" +
 			"        var cf2 = document.getElementById('curFail');" +
 			"        if (haveCounts) {" +
 			"          if (cd) { cd.textContent = 'Deleted: ' + (runDeleted || 0).toLocaleString(); }" +
-			"          if (cf2) { cf2.textContent = 'Failed: ' + (runFailed || 0).toLocaleString(); if (curHasFail) { cf2.className = 'type-fail has-fail'; } }" +
+			"          if (cf2) { cf2.textContent = 'Failed: ' + (runFailed || 0).toLocaleString(); if (runSkipped > 0) { cf2.innerHTML += '<br>Skipped: ' + runSkipped.toLocaleString(); } if (curHasFail) { cf2.className = 'type-fail has-fail'; } }" +
 			"        }" +
 			"        var curItem = document.querySelector('.type-current');" +
 			"        if (curItem) {" +
@@ -2328,6 +2454,7 @@ define([
 			"          noteText.textContent = 'Moving to next record type...';" +
 			"          var af = document.getElementById('accDeletedField'); if (af) { af.value = totDeleted; }" +
 			"          var ff = document.getElementById('accFailedField'); if (ff) { ff.value = totFailed; }" +
+			"          var kf = document.getElementById('accSkippedField'); if (kf) { kf.value = totSkipped; }" +
 			"          var rf = document.getElementById('accResultsField'); if (rf) { rf.value = newResults; }" +
 			"          setTimeout(function() {" +
 			'            document.getElementById("chainForm").submit();' +
@@ -2338,7 +2465,7 @@ define([
 			"          noteText.textContent = 'You can now start a new deletion.';" +
 			"          showSummary(isChain ? 'Total' : '');" +
 			"          if (isChain) {" +
-			"            document.getElementById('titleText').textContent = (totFailed > 0) ? 'Deletion Complete' : 'All Records Deleted';" +
+			"            document.getElementById('titleText').textContent = (totFailed > 0 || totSkipped > 0) ? 'Deletion Complete' : 'All Records Deleted';" +
 			"            document.getElementById('subtitleText').textContent = (totFailed > 0) ? ('All ' + chainTotal + ' record types processed \\u2014 ' + totFailed.toLocaleString() + ' record(s) could not be deleted') : ('All ' + chainTotal + ' record types processed successfully');" +
 			"            var cpt = document.getElementById('chainProgressTitle');" +
 			"            if (cpt) { cpt.textContent = 'All ' + chainTotal + ' of ' + chainTotal + ' Completed'; }" +

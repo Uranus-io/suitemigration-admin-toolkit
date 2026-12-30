@@ -10,10 +10,10 @@ Two scripts do the work.
 
 | Script | Type | Purpose |
 |--------|------|---------|
-| `SuiteMigration_AdminToolkit_SuiteLet.js` | Suitelet | The user interface. Pick a subsidiary, External ID criteria, record type and date filter, confirm, then watch it run |
+| `SuiteMigration_AdminToolkit_SuiteLet.js` | Suitelet | The user interface. Pick a subsidiary, External ID criteria, optional source, record type and date filter, confirm, then watch it run |
 | `SuiteMigration_AdminToolkit_MapReduce.js` | Map/Reduce | Does the deleting, in the background |
 
-The Suitelet takes what you selected and hands it to the Map/Reduce as seven script parameters. The Map/Reduce turns those into a saved search and deletes what it finds. While that happens the Suitelet polls the task status, which is how you get live progress and the deleted and failed counts at the end.
+The Suitelet takes what you selected and hands it to the Map/Reduce as eight script parameters. The Map/Reduce turns those into a saved search and deletes what it finds. While that happens the Suitelet polls the task status, which is how you get live progress and the deleted and failed counts at the end.
 
 > ⚠️ **Deletions are permanent and cannot be undone.** Test in a Sandbox account before you run this in Production.
 
@@ -41,7 +41,7 @@ The Suitelet takes what you selected and hands it to the Map/Reduce as seven scr
 
 ## 4. Add Script Parameters
 
-Open the **Parameters** subtab and add all seven. Every one is **Free-Form Text**.
+Open the **Parameters** subtab and add all eight. Every one is **Free-Form Text**.
 
 | # | Label *(any preferred name)* | ID **(Mandatory)** | Type | Purpose |
 |---|------------------------------|--------------------|------|---------|
@@ -52,8 +52,18 @@ Open the **Parameters** subtab and add all seven. Every one is **Free-Form Text*
 | 5 | Transaction Date To | `_sm_trandate_to` | Free-Form Text | End of transaction date range |
 | 6 | Created Date From | `_sm_createddate_from` | Free-Form Text | Optional start of creation date range |
 | 7 | Created Date To | `_sm_createddate_to` | Free-Form Text | End of creation date range |
+| 8 | Source | `_sm_source` | Free-Form Text | Source ID to limit the deletion to (`*` means every source) |
 
 Click **Save**.
+
+### Updating an existing install
+
+The **Source** parameter (`_sm_source`) was added after the first release. If you already have the toolkit installed:
+
+1. Open the Map/Reduce script record and add parameter 8 from the table above
+2. Replace **both** script files. Never update only one: an older Map/Reduce ignores the Source ID and would delete every source's records
+
+Until the parameter exists, deletion is disabled, even if you don't use the Source ID field.
 
 ---
 
@@ -128,6 +138,11 @@ This decides which records to target, based on their External ID.
 | Blank | Records with no External ID |
 | All populated values that match SuiteMigration | Records whose External ID matches the SuiteMigration format |
 
+**Source ID** *(optional)*
+Use this when records from more than one SuiteMigration source are in the same subsidiary and you only want to delete one source's records. Leave it blank to include every source.
+
+To find the ID, open any record that came from that source and look at its External ID. The Source ID is everything before the first double underscore (`__`). For `1111__55__txn_901`, enter `1111`. Enter it exactly, including upper and lower case. See §10 for what it does and doesn't match.
+
 **Step 3: Record Type** *(required)*
 One record type, or a group option. See §9.
 
@@ -144,10 +159,10 @@ A few rules apply once you pick a date range. The **To** date is required. The *
 **Step 5: Preview Deletion**
 The **Preview Deletion** button stays greyed out until you've chosen a Subsidiary (OneWorld only), an External ID option and a Record Type, plus a To date if you picked a date range.
 
-Clicking it opens a confirmation modal. The modal restates your criteria, the subsidiary, record type, External ID option and dates, and warns you that this cannot be undone. It doesn't list the individual records. From there, **Cancel** closes it and deletes nothing, **Delete Records** starts the job.
+Clicking it opens a confirmation modal. The modal restates your criteria, the subsidiary, record type, External ID option, source and dates, and warns you that this cannot be undone. It doesn't list the individual records. From there, **Cancel** closes it and deletes nothing, **Delete Records** starts the job.
 
 **Step 6: Progress**
-The Map/Reduce runs in the background while the page reports on it. You'll see `Scanning records...` while the search runs, then `Deleting: 8,400 of 20,000 records` with a percentage based on how many records have actually been processed. When it finishes you get a summary line with the total deleted and the total failed, with failures in red.
+The Map/Reduce runs in the background while the page reports on it. You'll see `Scanning records...` while the search runs, then `Deleting: 8,400 of 20,000 records` with a percentage based on how many records have actually been processed. When it finishes you get a summary line with the total deleted and the total failed, with failures in red. If a Source ID was entered and some customers were left in place, you also see how many were skipped.
 
 Group options add a bit more:
 
@@ -213,6 +228,7 @@ Subsidiary                              (OneWorld accounts only)
 AND  Date filter                        (if Created Date or Transaction Date is selected)
 AND  Record-type-specific condition     (only for the special types below)
 AND  External ID condition              (unless "All records" is selected)
+AND  Source                             (if a Source ID is entered)
 ```
 
 ### External ID conditions
@@ -223,6 +239,15 @@ AND  External ID condition              (unless "All records" is selected)
 | All populated values | `externalid IS NOT NULL` |
 | Blank | `externalid IS NULL` |
 | All populated values that match SuiteMigration | External ID matches the SuiteMigration format: `{org_id}__{source_id}__{prefix}_{id}` with prefixes `cmp_` / `txn_` / `itm_`, or begins with `sm_net` / `sm_rebuild` / `sm_manual` |
+
+### Source
+
+With a Source ID entered, only records whose External ID starts with exactly that ID followed by `__` are deleted. `1111` doesn't match `11112__…`.
+
+- Records with no External ID don't belong to any source, so they are never deleted. The **Blank** option can't be combined with a Source ID
+- **Journal Entries matching SuiteMigration Trial Balance push** aren't deleted. Their External IDs carry the migration ID instead of the Source ID, so the toolkit can't tell which source they belong to
+- Two migrations from the same source company share a Source ID, so this can't separate them
+- A record merged between sources keeps one External ID and counts as the source that ID starts with
 
 ### Special record types
 
@@ -255,6 +280,8 @@ So that they don't overlap, the plain types exclude them:
 
 Deleting a **Customer** takes its sub-customers and their contacts with it, working from the deepest level up. It also clears the vendor, employee and subsidiary relationships that would otherwise block the delete. So the records actually removed can outnumber the top-level count in the progress bar. Read this section before you confirm a customer deletion.
 
+With a **Source ID** entered, a customer is only deleted if every sub-customer and contact under it belongs to that source too. If one belongs to another source, or has no External ID, the customer is left unchanged and counted as **skipped**. Its sub-customers from the chosen source are still deleted when they match your filters themselves. `Customer Skipped` entries in the Map/Reduce execution log show each one and the record that caused it.
+
 **Items** are searched across all six item subtypes: Inventory, Non-Inventory, Service, Assembly, Kit and Group.
 
 ---
@@ -274,6 +301,7 @@ The code refers to these IDs directly. They **must match exactly** or the tool w
 | Parameter, Transaction Date To | `_sm_trandate_to` | `custscript_sm_trandate_to` |
 | Parameter, Created Date From | `_sm_createddate_from` | `custscript_sm_createddate_from` |
 | Parameter, Created Date To | `_sm_createddate_to` | `custscript_sm_createddate_to` |
+| Parameter, Source | `_sm_source` | `custscript_sm_source` |
 
 > The Suitelet's own script and deployment IDs are **not** in the code, so use whatever you want for those.
 
@@ -289,7 +317,7 @@ The code refers to these IDs directly. They **must match exactly** or the tool w
 | *"Missing value for script parameter: custscript_sm_…"* in the Map/Reduce execution log | The named parameter reached the Map/Reduce empty. Usually its ID doesn't match §11. If the Suitelet showed no banner, check the parameter on the script record anyway: the Suitelet skips its check when the user's role can't view script deployments |
 | *"A delete task is already running"* | An earlier Map/Reduce deployment is still going. Wait for it |
 | Progress finishes but no **Deleted / Failed** counts appear | The counts travel via `N/cache`, and the page fell back to a plain "Completed" message. The numbers are still in the Map/Reduce execution log, under the `Summary` audit entry |
-| Deletion returns 0 records | Check your filter combination. **Blank** External ID with Cash Expenses, Transfers or SM Trial Balance JEs matches nothing by design (see §10) |
+| Deletion returns 0 records | Check your filter combination. **Blank** External ID with Cash Expenses, Transfers or SM Trial Balance JEs matches nothing by design (see §10). If you entered a **Source ID**, check it against the External ID of a record from that source, including upper and lower case |
 | Records fail to delete | Almost always a dependent record or reference blocking the delete. Look for `Delete Failed` entries in the Map/Reduce execution log |
 | A journal entry linked to another one still fails to delete | Journal entries that fail because another transaction links to them are retried once the rest of the run is done, so one whose linked partner was deleted in the same run goes through. `JE Retry Deleted` entries in the execution log show which ones. If one still fails, its partner usually isn't in your selection, so widen the filters to include it |
 

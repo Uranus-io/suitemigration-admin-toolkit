@@ -25,7 +25,8 @@
  * - Deployment ID: customdeploy_sm_toolkit_delete_mr
  * - Parameters: custscript_sm_recordtype, custscript_sm_subsidiary,
  *   custscript_sm_externalid, custscript_sm_trandate_from, custscript_sm_trandate_to,
- *   custscript_sm_createddate_from, custscript_sm_createddate_to
+ *   custscript_sm_createddate_from, custscript_sm_createddate_to,
+ *   custscript_sm_source
  *
  * Date filtering:
  * - Transaction Date (trandate): Only applies to transaction record types.
@@ -78,7 +79,19 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 			id: "custscript_sm_createddate_to",
 			label: "Created Date To",
 		},
+		source: { id: "custscript_sm_source", label: "Source" },
 	};
+
+	// The Suitelet always sends the source parameter: a source ID, or this value
+	// when none was entered. An empty value therefore means the parameter is
+	// missing on the script record, and the run stops instead of quietly
+	// deleting every source's records. Keep in step with the Suitelet.
+	var ALL_SOURCES = "*";
+	// A source ID is the connection ID that starts each SuiteMigration External
+	// ID, up to the first "__". Keep in step with the Suitelet.
+	var SOURCE_ID_PATTERN = /^[A-Za-z0-9-]+(_[A-Za-z0-9-]+)*$/;
+	// Most IDs to put in one "anyof" search filter.
+	var ANYOF_LIMIT = 500;
 
 	// Two journal entries can be linked (for example by a $0 payment that
 	// NetSuite saved only as a link). The link blocks one direction: the entry
@@ -119,6 +132,48 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 		"cashrefund",
 	];
 
+	/**
+	 * The source this run is limited to, or "" for every source.
+	 * Throws if the value isn't a valid source ID, since it goes into a formula.
+	 */
+	function getSourceId() {
+		var value = runtime
+			.getCurrentScript()
+			.getParameter({ name: PARAMS.source.id });
+		if (value === ALL_SOURCES) {
+			return "";
+		}
+		if (!value || !SOURCE_ID_PATTERN.test(value)) {
+			throw new Error(
+				"Invalid value for script parameter " +
+					PARAMS.source.id +
+					" (" +
+					PARAMS.source.label +
+					"): " +
+					value,
+			);
+		}
+		return value;
+	}
+
+	/**
+	 * Search filter on whether a record belongs to a source: its External ID
+	 * starts with "<source ID>__". Compares the exact prefix rather than using
+	 * LIKE, where "_" is a wildcard. A blank External ID belongs to no source.
+	 */
+	function sourceFilter(sourceId, belongs) {
+		var prefix = sourceId + "__";
+		return [
+			"formulatext: CASE WHEN SUBSTR({externalid}, 1, " +
+				prefix.length +
+				") = '" +
+				prefix +
+				"' THEN '1' ELSE '0' END",
+			"is",
+			belongs ? "1" : "0",
+		];
+	}
+
 	function getInputData() {
 		var scriptObj = runtime.getCurrentScript();
 		var recordType = scriptObj.getParameter({ name: PARAMS.recordType.id });
@@ -154,9 +209,9 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 		// Name every required parameter that arrived empty. getParameter()
 		// returns null both when a parameter has no value and when it isn't
 		// defined on this script record at all (a wrong or missing ID), so the
-		// message covers both. The Suitelet always sends these three, so an
+		// message covers both. The Suitelet always sends these, so an
 		// empty one almost always means the parameter itself is missing.
-		var required = [PARAMS.recordType, PARAMS.externalId];
+		var required = [PARAMS.recordType, PARAMS.externalId, PARAMS.source];
 		if (isOneWorld) {
 			required.push(PARAMS.subsidiary);
 		}
@@ -183,6 +238,8 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 			);
 		}
 
+		var sourceId = getSourceId();
+
 		// Some types share a NetSuite record type but use externalid filters to distinguish
 		var isSmJE = recordType === "journalentry_sm";
 		var isCashExpense = recordType === "cashexpense";
@@ -207,6 +264,8 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 				subsidiaryId +
 				", External ID: " +
 				(externalIdMode || "N/A") +
+				", Source: " +
+				(sourceId || "All") +
 				", Is Transaction: " +
 				isTransaction +
 				", Tran Date: " +
@@ -343,6 +402,14 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 			]);
 		}
 
+		// Source filter. Trial Balance push JEs (sm_net / sm_rebuild / sm_manual)
+		// start with that text and carry the migration ID, not the connection ID,
+		// so they never match a source and are left alone when one is chosen.
+		if (sourceId) {
+			if (filters.length) { filters.push("AND"); }
+			filters.push(sourceFilter(sourceId, true));
+		}
+
 		var columns = isItem ? ["internalid", "type"] : ["internalid"];
 
 		return search.create({
@@ -419,13 +486,41 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 
 		try {
 			if (recordType === "customer") {
+				var sourceId = getSourceId();
+
 				// Step 1: Collect ALL descendants first (children, grandchildren, etc.)
-				var allDescendants = collectAllDescendants(recordId);
+				var allDescendants = collectAllDescendants(recordId, !!sourceId);
+
+				// With a source chosen, leave the whole customer alone if anything
+				// under it isn't from that source. This runs before any change.
+				// Its sub-customers from the source that match the filters are
+				// still deleted, by their own reduce call.
+				var otherSource = sourceId
+					? findOtherSource([recordId].concat(allDescendants), sourceId)
+					: null;
+				if (otherSource) {
+					log.audit(
+						"Customer Skipped",
+						"ID: " +
+							recordId +
+							", has a " +
+							otherSource.label +
+							" (ID: " +
+							otherSource.id +
+							") that isn't from source " +
+							sourceId,
+					);
+					context.write({
+						key: "result",
+						value: JSON.stringify({ deleted: 0, failed: 0, skipped: 1 }),
+					});
+					return;
+				}
 
 				// Step 2: Delete from deepest level up (grandchildren first, then children)
 				for (var i = allDescendants.length - 1; i >= 0; i--) {
 					var descendantId = allDescendants[i];
-					var result = deleteCustomerSafely(descendantId);
+					var result = deleteCustomerSafely(descendantId, sourceId);
 					if (result) {
 						deletedCount++;
 					} else {
@@ -434,7 +529,7 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 				}
 
 				// Step 3: Delete contacts for main customer
-				deleteLinkedRecords("contact", "company", recordId);
+				deleteLinkedRecords("contact", "company", recordId, sourceId);
 
 				// Step 4: Clear relationships for main customer
 				clearCustomerRelationships(recordId);
@@ -477,8 +572,9 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 	/**
 	 * Collect ALL descendants of a customer (children, grandchildren, great-grandchildren, etc.)
 	 * Returns array of IDs ordered by hierarchy level (parents before children)
+	 * With strict, a failed search throws instead of returning a partial list.
 	 */
-	function collectAllDescendants(customerId) {
+	function collectAllDescendants(customerId, strict) {
 		var allDescendants = [];
 		var queue = [customerId];
 		var visited = {};
@@ -504,6 +600,9 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 					return true;
 				});
 			} catch (e) {
+				if (strict) {
+					throw e;
+				}
 				// Continue if search fails
 			}
 		}
@@ -512,13 +611,54 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 	}
 
 	/**
+	 * Find a sub-customer or contact of these customers that doesn't belong to
+	 * the source. The first ID is the customer being deleted, the rest are its
+	 * descendants. Returns { label, id }, or null if everything belongs.
+	 * Search errors are thrown, so a failed check never lets a delete through.
+	 */
+	function findOtherSource(customerIds, sourceId) {
+		return (
+			findNotFromSource(
+				"customer",
+				"internalid",
+				customerIds.slice(1),
+				sourceId,
+				"sub-customer",
+			) ||
+			findNotFromSource("contact", "company", customerIds, sourceId, "contact")
+		);
+	}
+
+	function findNotFromSource(recordType, fieldId, ids, sourceId, label) {
+		var found = null;
+		for (var i = 0; i < ids.length && !found; i += ANYOF_LIMIT) {
+			search
+				.create({
+					type: recordType,
+					filters: [
+						[fieldId, "anyof", ids.slice(i, i + ANYOF_LIMIT)],
+						"AND",
+						sourceFilter(sourceId, false),
+					],
+					columns: ["internalid"],
+				})
+				.run()
+				.each(function (result) {
+					found = { label: label, id: result.getValue("internalid") };
+					return false;
+				});
+		}
+		return found;
+	}
+
+	/**
 	 * Safely delete a customer - handles contacts and relationships first
 	 * Returns true if deleted, false if failed
 	 */
-	function deleteCustomerSafely(customerId) {
+	function deleteCustomerSafely(customerId, sourceId) {
 		try {
 			// Delete contacts first
-			deleteLinkedRecords("contact", "company", customerId);
+			deleteLinkedRecords("contact", "company", customerId, sourceId);
 
 			// Clear relationships
 			clearCustomerRelationships(customerId);
@@ -573,13 +713,18 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 	}
 
 	/**
-	 * Delete all records linked to a parent entity
+	 * Delete all records linked to a parent entity, or with a source, only the
+	 * ones that belong to it
 	 */
-	function deleteLinkedRecords(recordType, fieldId, parentId) {
+	function deleteLinkedRecords(recordType, fieldId, parentId, sourceId) {
 		try {
+			var filters = [[fieldId, "anyof", parentId]];
+			if (sourceId) {
+				filters.push("AND", sourceFilter(sourceId, true));
+			}
 			var linkedSearch = search.create({
 				type: recordType,
-				filters: [[fieldId, "anyof", parentId]],
+				filters: filters,
 				columns: ["internalid"],
 			});
 
@@ -647,6 +792,7 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 	function summarize(summary) {
 		var totalDeleted = 0;
 		var totalFailed = 0;
+		var totalSkipped = 0;
 		var failedJournalIds = [];
 
 		if (summary.isRestarted) {
@@ -662,6 +808,7 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 					var data = JSON.parse(value);
 					totalDeleted += data.deleted || 0;
 					totalFailed += data.failed || 0;
+					totalSkipped += data.skipped || 0;
 				} catch (e) {
 					// Skip invalid data
 				}
@@ -691,6 +838,8 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 				totalDeleted +
 				", Failed: " +
 				totalFailed +
+				", Skipped: " +
+				totalSkipped +
 				", Deleted on JE Retry: " +
 				retried,
 		);
@@ -708,6 +857,7 @@ define(["N/search", "N/record", "N/runtime", "N/log", "N/cache"], function (
 				value: JSON.stringify({
 					deleted: totalDeleted,
 					failed: totalFailed,
+					skipped: totalSkipped,
 				}),
 				ttl: 3600,
 			});
